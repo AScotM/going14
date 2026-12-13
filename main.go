@@ -1,8 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-only
 package main
 
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
@@ -149,6 +151,11 @@ func (e *FilterError) Unwrap() error {
 }
 
 type Socket struct {
+	Family     string `json:"family"`
+	Inode      string `json:"inode"`
+	UID        uint64 `json:"uid"`
+	TxQueue    uint64 `json:"tx_queue"`
+	RxQueue    uint64 `json:"rx_queue"`
 	LocalIP    string `json:"local_ip"`
 	LocalPort  int    `json:"local_port"`
 	RemoteIP   string `json:"remote_ip"`
@@ -159,12 +166,12 @@ type Socket struct {
 }
 
 type ConnectionStats struct {
-	Total      int            `json:"total"`
-	ByState    map[string]int `json:"by_state"`
-	ByProcess  map[string]int `json:"by_process"`
-	Timestamp  time.Time      `json:"timestamp"`
-	IPv4Count  int            `json:"ipv4_count"`
-	IPv6Count  int            `json:"ipv6_count"`
+	Total     int            `json:"total"`
+	ByState   map[string]int `json:"by_state"`
+	ByProcess map[string]int `json:"by_process"`
+	Timestamp time.Time      `json:"timestamp"`
+	IPv4Count int            `json:"ipv4_count"`
+	IPv6Count int            `json:"ipv6_count"`
 }
 
 type Config struct {
@@ -249,10 +256,10 @@ func (o *OSFileReader) Stat(path string) (os.FileInfo, error) {
 }
 
 type DNSCache struct {
-	mu       sync.RWMutex
-	entries  map[string]dnsCacheEntry
-	ttl      time.Duration
-	maxSize  int
+	mu      sync.RWMutex
+	entries map[string]dnsCacheEntry
+	ttl     time.Duration
+	maxSize int
 }
 
 type dnsCacheEntry struct {
@@ -274,29 +281,29 @@ func (c *DNSCache) Get(ip string) (string, bool) {
 	c.mu.RLock()
 	entry, exists := c.entries[ip]
 	c.mu.RUnlock()
-	
+
 	if !exists {
 		return "", false
 	}
-	
+
 	if time.Now().After(entry.expiresAt) {
 		c.mu.Lock()
 		delete(c.entries, ip)
 		c.mu.Unlock()
 		return "", false
 	}
-	
+
 	return entry.hostname, true
 }
 
 func (c *DNSCache) Set(ip, hostname string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	
+
 	if len(c.entries) >= c.maxSize {
 		c.evictOldest()
 	}
-	
+
 	c.entries[ip] = dnsCacheEntry{
 		hostname:  hostname,
 		expiresAt: time.Now().Add(c.ttl),
@@ -306,14 +313,14 @@ func (c *DNSCache) Set(ip, hostname string) {
 func (c *DNSCache) evictOldest() {
 	var oldestKey string
 	var oldestTime time.Time
-	
+
 	for k, v := range c.entries {
 		if oldestKey == "" || v.expiresAt.Before(oldestTime) {
 			oldestKey = k
 			oldestTime = v.expiresAt
 		}
 	}
-	
+
 	if oldestKey != "" {
 		delete(c.entries, oldestKey)
 	}
@@ -322,7 +329,7 @@ func (c *DNSCache) evictOldest() {
 func (c *DNSCache) cleanup() {
 	ticker := time.NewTicker(c.ttl)
 	defer ticker.Stop()
-	
+
 	for range ticker.C {
 		c.mu.Lock()
 		now := time.Now()
@@ -354,7 +361,7 @@ func NewProcessManager(fileReader FileReader, logger *Logger) *ProcessManager {
 }
 
 func (pm *ProcessManager) Get(refreshInterval time.Duration) map[string]string {
-	pm.mu.RLock()
+	pm.mu.Lock()
 	cacheValid := pm.cache != nil && time.Since(pm.lastUpdate) <= refreshInterval
 	if cacheValid {
 		result := make(map[string]string, len(pm.cache))
@@ -362,10 +369,10 @@ func (pm *ProcessManager) Get(refreshInterval time.Duration) map[string]string {
 			result[k] = v
 		}
 		pm.hitCount++
-		pm.mu.RUnlock()
+		pm.mu.Unlock()
 		return result
 	}
-	pm.mu.RUnlock()
+	pm.mu.Unlock()
 
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
@@ -381,7 +388,7 @@ func (pm *ProcessManager) Get(refreshInterval time.Duration) map[string]string {
 
 	pm.cache = pm.buildProcessMap()
 	pm.lastUpdate = time.Now()
-	
+
 	if len(pm.cache) > MaxCacheSize {
 		newCache := make(map[string]string)
 		count := 0
@@ -394,9 +401,9 @@ func (pm *ProcessManager) Get(refreshInterval time.Duration) map[string]string {
 		}
 		pm.cache = newCache
 	}
-	
+
 	pm.missCount++
-	
+
 	result := make(map[string]string, len(pm.cache))
 	for k, v := range pm.cache {
 		result[k] = v
@@ -433,7 +440,11 @@ func (pm *ProcessManager) buildProcessMap() map[string]string {
 
 		if processName != "" {
 			for inode := range inodes {
-				processMap[inode] = fmt.Sprintf("%s (%s)", processName, pid)
+				owner := fmt.Sprintf("%s (%s)", processName, pid)
+				if processMap[inode] != "" {
+					processMap[inode] += ", "
+				}
+				processMap[inode] += owner
 			}
 		}
 	}
@@ -499,7 +510,7 @@ func NewConnectionTracker(maxHistory time.Duration) *ConnectionTracker {
 func (ct *ConnectionTracker) startCleanup() {
 	ticker := time.NewTicker(ct.maxHistory / 2)
 	defer ticker.Stop()
-	
+
 	for {
 		select {
 		case <-ticker.C:
@@ -513,7 +524,9 @@ func (ct *ConnectionTracker) startCleanup() {
 func (ct *ConnectionTracker) Track(connKey string) {
 	ct.mu.Lock()
 	defer ct.mu.Unlock()
-	ct.history[connKey] = time.Now()
+	if _, exists := ct.history[connKey]; !exists {
+		ct.history[connKey] = time.Now()
+	}
 }
 
 func (ct *ConnectionTracker) cleanup() {
@@ -551,7 +564,7 @@ type JSONExporter struct {
 }
 
 func (e *JSONExporter) Export(sockets []Socket, stats ConnectionStats) error {
-	file, err := os.Create(e.filePath)
+	file, err := os.OpenFile(e.filePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
@@ -573,7 +586,7 @@ type CSVExporter struct {
 }
 
 func (e *CSVExporter) Export(sockets []Socket, stats ConnectionStats) error {
-	file, err := os.Create(e.filePath)
+	file, err := os.OpenFile(e.filePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
@@ -610,7 +623,7 @@ type StreamingJSONExporter struct {
 }
 
 func (e *StreamingJSONExporter) Export(sockets []Socket, stats ConnectionStats) error {
-	file, err := os.Create(e.filePath)
+	file, err := os.OpenFile(e.filePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
@@ -683,17 +696,17 @@ func safePath(path string) bool {
 	if path == "" {
 		return false
 	}
-	
+
 	cleanPath := filepath.Clean(path)
-	
+
 	if !strings.HasPrefix(cleanPath, "/proc/net/") {
 		return false
 	}
-	
+
 	if strings.Contains(cleanPath, "..") {
 		return false
 	}
-	
+
 	return true
 }
 
@@ -710,50 +723,29 @@ func validateIPRange(ipRange string) error {
 	return fmt.Errorf("invalid IP range: %s", ipRange)
 }
 
+// parseHexIPPort decodes native-endian 32-bit words emitted by Linux procfs.
 func parseHexIPPort(s string, isIPv6 bool) (string, int, error) {
-	parts := strings.Split(s, ":")
-	if len(parts) < 2 {
-		return "", 0, &ParseError{Field: "ip:port", Value: s, Err: errors.New("invalid format")}
+	address, portText, ok := strings.Cut(s, ":")
+	if !ok {
+		return "", 0, fmt.Errorf("invalid endpoint %q", s)
 	}
-
-	var ipHex, portHex string
-	
+	raw, err := hex.DecodeString(address)
+	size := 4
 	if isIPv6 {
-		portHex = parts[len(parts)-1]
-		ipHex = strings.Join(parts[:len(parts)-1], ":")
-	} else {
-		ipHex, portHex = parts[0], parts[1]
+		size = 16
 	}
-
-	if !isIPv6 {
-		ipBytes, err := hex.DecodeString(ipHex)
-		if err != nil {
-			return "", 0, &ParseError{Field: "IP", Value: ipHex, Err: err}
-		}
-		
-		for i, j := 0, len(ipBytes)-1; i < j; i, j = i+1, j-1 {
-			ipBytes[i], ipBytes[j] = ipBytes[j], ipBytes[i]
-		}
-		
-		ip := net.IP(ipBytes).String()
-		port, err := strconv.ParseInt(portHex, 16, 32)
-		if err != nil {
-			return "", 0, &ParseError{Field: "port", Value: portHex, Err: err}
-		}
-		return ip, int(port), nil
+	if err != nil || len(raw) != size {
+		return "", 0, fmt.Errorf("invalid address %q", address)
 	}
-
-	ip := net.ParseIP(ipHex)
-	if ip == nil {
-		return "", 0, &ParseError{Field: "IP", Value: ipHex, Err: errors.New("invalid IPv6 address")}
+	for i := 0; i < size; i += 4 {
+		word := binary.BigEndian.Uint32(raw[i : i+4])
+		binary.NativeEndian.PutUint32(raw[i:i+4], word)
 	}
-	
-	port, err := strconv.ParseInt(portHex, 16, 32)
+	port, err := strconv.ParseUint(portText, 16, 16)
 	if err != nil {
-		return "", 0, &ParseError{Field: "port", Value: portHex, Err: err}
+		return "", 0, err
 	}
-	
-	return ip.String(), int(port), nil
+	return net.IP(raw).String(), int(port), nil
 }
 
 func readTCPConnectionsWithReader(reader FileReader, filePath string, verbose bool, isIPv6 bool, procMap map[string]string, logger *Logger) ([]Socket, error) {
@@ -763,16 +755,14 @@ func readTCPConnectionsWithReader(reader FileReader, filePath string, verbose bo
 
 	file, err := reader.Open(filePath)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
+
 		return nil, &ConnectionError{Op: "open", Path: filePath, Err: err}
 	}
 	defer file.Close()
 
 	sockets := socketPool.Get().([]Socket)
 	sockets = sockets[:0]
-	
+
 	defer func() {
 		for i := range sockets {
 			sockets[i] = Socket{}
@@ -833,7 +823,18 @@ func readTCPConnectionsWithReader(reader FileReader, filePath string, verbose bo
 			process = "Unknown"
 		}
 
-		sockets = append(sockets, Socket{
+		tx, rx, _ := strings.Cut(fields[4], ":")
+		txq, e1 := strconv.ParseUint(tx, 16, 64)
+		rxq, e2 := strconv.ParseUint(rx, 16, 64)
+		uid, e3 := strconv.ParseUint(fields[7], 10, 64)
+		if e1 != nil || e2 != nil || e3 != nil {
+			continue
+		}
+		family := "ipv4"
+		if isIPv6 {
+			family = "ipv6"
+		}
+		sockets = append(sockets, Socket{Family: family, Inode: inode, UID: uid, TxQueue: txq, RxQueue: rxq,
 			LocalIP:    localIP,
 			LocalPort:  localPort,
 			RemoteIP:   remoteIP,
@@ -844,7 +845,7 @@ func readTCPConnectionsWithReader(reader FileReader, filePath string, verbose bo
 	}
 
 	if err := scanner.Err(); err != nil {
-		return sockets, &ConnectionError{Op: "read", Path: filePath, Err: err}
+		return nil, &ConnectionError{Op: "read", Path: filePath, Err: err}
 	}
 
 	result := make([]Socket, len(sockets))
@@ -906,6 +907,12 @@ func validateFilters(state, localIP, remoteIP string) error {
 }
 
 func (c *Config) Validate() error {
+	if c.Port < 0 || c.Port > 65535 {
+		return fmt.Errorf("invalid port")
+	}
+	if c.ExportFile != "" && c.ExportFormat != "json" && c.ExportFormat != "csv" {
+		return fmt.Errorf("invalid export format")
+	}
 	if c.WatchInterval < 0 {
 		return &ConfigError{Field: "watch_interval", Value: c.WatchInterval, Err: errors.New("cannot be negative")}
 	}
@@ -985,6 +992,13 @@ func (c *Config) ApplyDefaults() {
 	}
 }
 
+func hostPrefix(ip string) string {
+	if strings.Contains(ip, ":") {
+		return "/128"
+	}
+	return "/32"
+}
+
 func filterSockets(sockets []Socket, state, localIP, remoteIP, process string, port int) ([]Socket, error) {
 	if state == "" && localIP == "" && remoteIP == "" && port == 0 && process == "" {
 		return sockets, nil
@@ -995,7 +1009,7 @@ func filterSockets(sockets []Socket, state, localIP, remoteIP, process string, p
 
 	if localIP != "" {
 		if _, localNet, err = net.ParseCIDR(localIP); err != nil {
-			_, localNet, err = net.ParseCIDR(localIP + "/32")
+			_, localNet, err = net.ParseCIDR(localIP + hostPrefix(localIP))
 			if err != nil {
 				return nil, &FilterError{FilterType: "local_ip", Value: localIP, Err: err}
 			}
@@ -1004,7 +1018,7 @@ func filterSockets(sockets []Socket, state, localIP, remoteIP, process string, p
 
 	if remoteIP != "" {
 		if _, remoteNet, err = net.ParseCIDR(remoteIP); err != nil {
-			_, remoteNet, err = net.ParseCIDR(remoteIP + "/32")
+			_, remoteNet, err = net.ParseCIDR(remoteIP + hostPrefix(remoteIP))
 			if err != nil {
 				return nil, &FilterError{FilterType: "remote_ip", Value: remoteIP, Err: err}
 			}
@@ -1068,7 +1082,7 @@ func calculateStats(sockets []Socket) ConnectionStats {
 		stats.ByState[socket.State]++
 		stats.ByProcess[socket.Process]++
 
-		if strings.Contains(socket.LocalIP, ":") {
+		if socket.Family == "ipv6" {
 			stats.IPv6Count++
 		} else {
 			stats.IPv4Count++
@@ -1079,16 +1093,16 @@ func calculateStats(sockets []Socket) ConnectionStats {
 }
 
 type DNSWorkerPool struct {
-	jobs    chan func()
-	wg      sync.WaitGroup
-	logger  *Logger
-	ctx     context.Context
-	cancel  context.CancelFunc
+	jobs   chan func()
+	wg     sync.WaitGroup
+	logger *Logger
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 func NewDNSWorkerPool(maxWorkers int, logger *Logger) *DNSWorkerPool {
 	ctx, cancel := context.WithCancel(context.Background())
-	
+
 	pool := &DNSWorkerPool{
 		jobs:   make(chan func(), maxWorkers*2),
 		logger: logger,
@@ -1153,23 +1167,23 @@ func resolveHosts(ctx context.Context, sockets []Socket, timeout time.Duration, 
 
 	for i := range sockets {
 		wg.Add(1)
-		
+
 		if err := pool.Submit(func() {
 			defer wg.Done()
-			
+
 			ip := sockets[i].RemoteIP
 			if ip == "0.0.0.0" || ip == "::" || ip == "*" {
 				return
 			}
-			
+
 			if cached, found := dnsCache.Get(ip); found {
 				sockets[i].Resolved = cached
 				return
 			}
-			
+
 			resolveCtx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
-			
+
 			names, err := resolver.LookupAddr(resolveCtx, ip)
 			if err == nil && len(names) > 0 {
 				hostname := strings.TrimRight(names[0], ".")
@@ -1214,17 +1228,17 @@ func calculateColumnWidths(sockets []Socket) columnWidths {
 		if len(s.State) > widths.state {
 			widths.state = len(s.State)
 		}
-		
-		l := fmt.Sprintf("%s:%d", s.LocalIP, s.LocalPort)
+
+		l := net.JoinHostPort(s.LocalIP, strconv.Itoa(s.LocalPort))
 		if len(l) > widths.local {
 			widths.local = len(l)
 		}
-		
-		r := fmt.Sprintf("%s:%d", s.RemoteIP, s.RemotePort)
+
+		r := net.JoinHostPort(s.RemoteIP, strconv.Itoa(s.RemotePort))
 		if len(r) > widths.remote {
 			widths.remote = len(r)
 		}
-		
+
 		proc := s.Process
 		if s.Resolved != "" {
 			proc = fmt.Sprintf("%s [%s]", proc, s.Resolved)
@@ -1239,10 +1253,10 @@ func calculateColumnWidths(sockets []Socket) columnWidths {
 
 func displayTableHeader(widths columnWidths) {
 	fmt.Printf("\nACTIVE TCP CONNECTIONS:\n")
-	fmt.Printf("%-*s %-*s %-*s %-*s\n", 
-		widths.state, "State", 
-		widths.local, "Local Address", 
-		widths.remote, "Remote Address", 
+	fmt.Printf("%-*s %-*s %-*s %-*s\n",
+		widths.state, "State",
+		widths.local, "Local Address",
+		widths.remote, "Remote Address",
 		widths.proc, "Process")
 	fmt.Println(strings.Repeat("-", widths.state+widths.local+widths.remote+widths.proc+3))
 }
@@ -1254,23 +1268,26 @@ func formatTableRow(s Socket, widths columnWidths, noColor bool) {
 			state = fmt.Sprintf(cf, s.State)
 		}
 	}
-	
-	localAddr := fmt.Sprintf("%s:%d", s.LocalIP, s.LocalPort)
-	remoteAddr := fmt.Sprintf("%s:%d", s.RemoteIP, s.RemotePort)
+
+	localAddr := net.JoinHostPort(s.LocalIP, strconv.Itoa(s.LocalPort))
+	remoteAddr := net.JoinHostPort(s.RemoteIP, strconv.Itoa(s.RemotePort))
 	process := s.Process
-	
+
 	if s.Resolved != "" {
 		process = fmt.Sprintf("%s [%s]", process, s.Resolved)
 	}
-	
-	fmt.Printf("%-*s %-*s %-*s %-*s\n", 
-		widths.state, state, 
-		widths.local, localAddr, 
-		widths.remote, remoteAddr, 
+
+	fmt.Printf("%-*s %-*s %-*s %-*s\n",
+		widths.state, state,
+		widths.local, localAddr,
+		widths.remote, remoteAddr,
 		widths.proc, process)
 }
 
 func displayJSON(sockets []Socket, showStats bool) error {
+	if sockets == nil {
+		sockets = []Socket{}
+	}
 	var output interface{}
 	if showStats {
 		stats := calculateStats(sockets)
@@ -1315,7 +1332,7 @@ func displayCSV(sockets []Socket) error {
 }
 
 func displayConnections(sockets []Socket, format string, noColor bool, watchMode bool, showStats bool) {
-	if len(sockets) == 0 {
+	if len(sockets) == 0 && format == "table" {
 		fmt.Println("No active TCP connections found")
 		return
 	}
@@ -1437,21 +1454,21 @@ func NewSignalHandler() *SignalHandler {
 
 func (s *SignalHandler) handleSignals() {
 	defer close(s.done)
-	
+
 	for {
 		select {
 		case sig, ok := <-s.signals:
 			if !ok {
 				return
 			}
-			
+
 			switch sig {
 			case os.Interrupt, syscall.SIGTERM:
-				fmt.Printf("\nReceived signal %v, shutting down...\n", sig)
+				fmt.Fprintf(os.Stderr, "\nReceived signal %v, shutting down...\n", sig)
 				s.cancel()
 				return
 			case syscall.SIGHUP:
-				fmt.Printf("\nReceived SIGHUP, reloading configuration...\n")
+				fmt.Fprintf(os.Stderr, "\nReceived SIGHUP, reloading configuration...\n")
 				select {
 				case s.reloadChan <- "reload":
 				default:
@@ -1480,7 +1497,7 @@ func (s *SignalHandler) Close() {
 }
 
 func loadConfig(filename string) (*Config, error) {
-	if !safePath(filename) {
+	if strings.TrimSpace(filename) == "" {
 		return nil, &ConnectionError{Op: "read config", Path: filename, Err: errors.New("invalid config path")}
 	}
 
@@ -1496,6 +1513,9 @@ func loadConfig(filename string) (*Config, error) {
 
 	config.ConfigFile = filename
 	config.ApplyDefaults()
+	if err := config.Validate(); err != nil {
+		return nil, err
+	}
 	return &config, nil
 }
 
@@ -1525,6 +1545,7 @@ func createExporter(exportFile, format string) (Exporter, error) {
 func processCycle(ctx context.Context, cfg *Config, procManager *ProcessManager, dnsCache *DNSCache, fileReader FileReader, perfTracker *PerformanceTracker, logger *Logger) error {
 	var sockets []Socket
 	var errors []string
+	var cycleErr error
 
 	perfTracker.Measure("read_connections", func() {
 		sockets, errors = readAllConnections(cfg.TCPFile, cfg.TCP6File, cfg.Verbose, cfg.MaxProcessAge, procManager, fileReader, logger)
@@ -1539,12 +1560,19 @@ func processCycle(ctx context.Context, cfg *Config, procManager *ProcessManager,
 	perfTracker.Measure("filter", func() {
 		filteredSockets, err := filterSockets(sockets, cfg.State, cfg.LocalIP, cfg.RemoteIP, cfg.Process, cfg.Port)
 		if err != nil {
+			cycleErr = err
 			logger.Error("Filter error: %v", err)
 			return
 		}
 		sockets = filteredSockets
 	})
 
+	if cycleErr != nil {
+		return cycleErr
+	}
+	if len(errors) > 0 {
+		return fmt.Errorf("incomplete collection: %s", strings.Join(errors, "; "))
+	}
 	perfTracker.Measure("sort", func() {
 		sockets = sortSockets(sockets, cfg.SortBy)
 	})
@@ -1561,11 +1589,13 @@ func processCycle(ctx context.Context, cfg *Config, procManager *ProcessManager,
 		perfTracker.Measure("export", func() {
 			exporter, err := createExporter(cfg.ExportFile, cfg.ExportFormat)
 			if err != nil {
+				cycleErr = err
 				logger.Error("Export error: %v", err)
 				return
 			}
 			stats := calculateStats(sockets)
 			if err := exporter.Export(sockets, stats); err != nil {
+				cycleErr = err
 				logger.Error("Export error: %v", err)
 			} else {
 				logger.Debug("Exported %d connections to %s", len(sockets), cfg.ExportFile)
@@ -1573,6 +1603,9 @@ func processCycle(ctx context.Context, cfg *Config, procManager *ProcessManager,
 		})
 	}
 
+	if cycleErr != nil {
+		return cycleErr
+	}
 	if cfg.Summary {
 		displaySummary(sockets, cfg.NoColor)
 	} else {
@@ -1582,12 +1615,12 @@ func processCycle(ctx context.Context, cfg *Config, procManager *ProcessManager,
 	if cfg.Verbose {
 		measurements := perfTracker.GetMeasurements()
 		hits, misses := procManager.GetStats()
-		
+
 		fmt.Println("\nPerformance Metrics:")
 		for op, duration := range measurements {
 			fmt.Printf("  %s: %v\n", op, duration)
 		}
-		
+
 		if hits+misses > 0 {
 			hitRate := float64(hits) / float64(hits+misses) * 100
 			fmt.Printf("  process_cache: hits=%d misses=%d hit_rate=%.1f%%\n", hits, misses, hitRate)
@@ -1610,7 +1643,7 @@ func runApplication(ctx context.Context, cfg *Config) error {
 	var configMutex sync.RWMutex
 
 	if currentConfig.WatchInterval > 0 {
-		fmt.Printf("Monitoring TCP connections every %v. Press Ctrl+C to stop.\n", currentConfig.WatchInterval)
+		fmt.Fprintf(os.Stderr, "Monitoring TCP connections every %v. Press Ctrl+C to stop.\n", currentConfig.WatchInterval)
 	}
 
 	var lastRun time.Time
@@ -1641,7 +1674,7 @@ func runApplication(ctx context.Context, cfg *Config) error {
 				}
 			}
 
-			if watchInterval > 0 {
+			if watchInterval > 0 && currentConfig.Format == "table" {
 				clearScreen()
 			}
 
@@ -1658,7 +1691,11 @@ func runApplication(ctx context.Context, cfg *Config) error {
 			}
 
 			lastRun = time.Now()
-			time.Sleep(watchInterval)
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(watchInterval):
+			}
 		}
 	}
 }
